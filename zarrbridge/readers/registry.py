@@ -9,7 +9,7 @@ from zarrbridge.readers.base import IndexTimeout, Opened, ReaderRejected
 from zarrbridge.readers.mrc.header import MRC_SUFFIXES, sniff_mrc
 from zarrbridge.readers.mrc.reader import MrcReader
 from zarrbridge.readers.refkv_reader import RefkvReader
-from zarrbridge.readers.tiff.reader import TIFF_MAGICS, TiffReader
+from zarrbridge.readers.tiff.reader import TIFF_MAGICS, TiffReader, is_single_ifd_stack
 
 HEAD_BYTES = 64 * 1024
 _mrc = MrcReader()
@@ -47,6 +47,9 @@ def open_dataset_reader(path: Path, config: Any, cache_dir: Path | None = None, 
     if head[:4] in TIFF_MAGICS:
         order = ("refkv", "tiff") if config.readers.tiff.prefer == "refkv" else ("tiff", "refkv")
         errors = []
+        if is_single_ifd_stack(path):
+            order = ("tiff",)
+            errors.append("refkv skipped: ImageJ stack with one IFD, of which refkv 0.2.0 reads only the first plane")
         for name in order:
             try:
                 if name == "refkv":

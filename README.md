@@ -67,7 +67,8 @@ load. Links use an `auto` layer, so Neuroglancer applies the OME `omero` channel
   `tiff` (tifffile; one strip or tile per chunk, decoded and re-encoded as zstd when the codec is not
   client-decodable), `refkv` (everything refkv zarrifies, references resolved by refkv). Selection:
   `.mrc/.rec/.st/.ali/.map` → mrc; TIFF → refkv, falling back to tifffile when refkv rejects (ImageJ stacks
-  without OME-XML, short-tailed Deflate/zstd strips, ...); anything refkv sniffs → refkv.
+  without OME-XML, short-tailed Deflate/zstd strips, ...), and straight to tifffile for an ImageJ stack with one
+  IFD (the layout ImageJ writes past 4 GB; refkv 0.2.0 reads only its first plane); anything refkv sniffs → refkv.
 - **Store stack** (`zarrbridge/store/`): `TranscodeStore` (codec allowlist) → `PyramidOverlay` (levels ≥ 1 from
   the cache while the fingerprint is valid) → `MetadataStore` (the builder's `info.json` is the authority).
 - **Cache** (`zarrbridge/cache/`): `<dir>/.zarrbridge/<file>/` beside the data when writable, else

@@ -8,7 +8,8 @@ import tifffile
 AXIS_MAP = {"T": "t", "Z": "z", "C": "c", "Y": "y", "X": "x", "S": "c", "I": "z", "Q": "z"}
 UNIT_MAP = {"µm": "micrometer", "um": "micrometer", "micron": "micrometer", "microns": "micrometer",
             "nm": "nanometer", "mm": "millimeter", "cm": "centimeter", "m": "meter", "Å": "angstrom",
-            "angstrom": "angstrom", "pixel": None, "": None, "inch": "inch"}
+            "angstrom": "angstrom", "pixel": None, "": None, "inch": "inch",
+            "\\u00B5m": "micrometer", "\\u00C5": "angstrom"}  # ImageJ writes non-ASCII as a literal \uXXXX
 
 
 def axis_names(tiff_axes: str) -> list[str]:
