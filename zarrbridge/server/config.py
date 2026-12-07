@@ -78,7 +78,7 @@ class BuildConfig:
     min_axis: int = 64
     max_levels: int = 8
     codec: str = "zstd:3"
-    method: str = "mean"
+    method: str = "auto"  # auto | mean | mode: mode for label data, which auto detects
     lock_stale_seconds: float = 6 * 3600
     factor_by_glob: dict[str, str] = field(default_factory=dict)
 

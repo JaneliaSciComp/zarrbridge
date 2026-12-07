@@ -315,7 +315,8 @@ Exit codes: `0` built, `3` `SKIPPED_LOCKED` (another builder holds the lock), `4
 ### 9.3 Level layout
 
 - Level `k` chunk shape = level-0 chunk shape, clamped to the level's shape, except that a plane-slab chunk `(1, R, W)` becomes `(1, min(R', 512), min(W', 512))`-style tiles when `W/2^k < W` would leave full-width slabs that are too thin; concretely: tiles of `512×512` in the downsampled axes for 2D-chunked data, cubes of the native edge for 3D-chunked data. The plan is recorded in the fingerprint.
-- Codec: `zstd(level=3)`; dtype preserved; block mean for intensity data with rounding; for integer label data (configurable `build.method = mean | mode`) mode is v1.1.
+- Codec: `zstd(level=3)`; dtype preserved; block mean for intensity data with rounding; block mode for label data. `build.method = auto | mean | mode`; `auto` samples a few planes and picks mode for integer data whose neighbours, away from the background, are almost always identical. All-zero blocks are not written.
+- Each built level is stored with the Zarr v3 sharding codec: the level's chunks packed into shards of up to 32 MiB of voxels, filled along the last axis first. The builder reads and writes one whole shard at a time.
 - `coordinateTransformations`: `scale = scale0 * factor^k`, `translation = scale0 * (factor^k − 1)/2` per downsampled axis (pixel-centre convention, identical to mrc-ng-server's `omezarr.py`).
 - `info.json` is written after all levels, listing level 0 as served by the reader (its metadata copied from the reader's generated `zarr.json`) and all built levels.
 
@@ -356,7 +357,7 @@ mode = "beside"; central_root = "~/.cache/zarrbridge/pyramids"; recheck_seconds 
 
 [build]
 auto = true; auto_max_bytes = "20GiB"; slots = 1; nice = 10
-factor = "auto"; min_axis = 64; max_levels = 8; codec = "zstd:3"; method = "mean"
+factor = "auto"; min_axis = 64; max_levels = 8; codec = "zstd:3"; method = "auto"
 [build.factor_by_glob]
 "*.st" = "2,2,1"
 

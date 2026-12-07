@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from zarrbridge.build.plan import choose_factor, plan_levels
+from zarrbridge.build.plan import choose_factor, plan_levels, shard_shape
 from zarrbridge.readers.base import ImageInfo
 from zarrbridge.server.config import Config
 from zarrbridge.store.omezarr import axis
@@ -67,3 +67,16 @@ def test_plan_levels_never_anisotropic_relative_to_previous():
         steps = {b.factor[k] // a.factor[k] for k in (1, 2)}
         assert steps == {2}, (a, b)
     assert lv[-1].shape == (3, 89, 59)
+
+
+def test_shards_group_chunks_into_few_files():
+    # one plane's tiles, then as many planes as fit in the byte target
+    assert shard_shape((1194, 536, 1049), (1, 512, 512), itemsize=2) == (29, 1024, 1536)
+    assert shard_shape((1194, 34, 66), (1, 34, 66), itemsize=2) == (1194, 34, 66)  # a small level is one file
+    assert shard_shape((250, 2000, 2000), (64, 64, 64), itemsize=1, target_bytes=64 * 64 * 64 * 8) == (64, 64, 512)
+    # a chunk already past the target is its own shard
+    assert shard_shape((10, 8192, 8192), (1, 8192, 8192), itemsize=2) == (1, 8192, 8192)
+    lv = plan_levels(img((1194, 1072, 2098), (1, 1072, 2098)), (1, 2, 2), itemsize=2)
+    assert lv[0].shards is None and lv[1].shards == (29, 1024, 1536)
+    for l in lv[1:]:
+        assert all(s % c == 0 for s, c in zip(l.shards, l.chunks))

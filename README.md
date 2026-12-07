@@ -128,6 +128,12 @@ zarrbridge is a generalisation of ideas and code from several projects. The orig
 - [bffile](https://github.com/imaging-formats/bffile): the modern Bio-Formats wrapper. The reader interface
   is designed so a Bio-Formats reader can slot in behind an optional extra for the long tail of formats.
 
+## How levels are built
+
+The downsample follows [zarr-multiscale](https://github.com/janelia-cellmap/zarr-multiscale): intensities by block mean, labels by block mode (the most frequent value, so no level holds an id that no object has), and a block that is all zero is not written. `build.method = auto` (the default) reads a few planes and uses mode when the data looks like labels: integers whose neighbours, away from the background, are almost always identical. Set `build.method` or pass `--method mean|mode` to choose.
+
+Each built level is a Zarr v3 array with the sharding codec: viewer-sized chunks packed into files of up to 32 MiB of voxels, so a level is a few files rather than one per chunk. Viewers read a chunk as a byte range of its shard.
+
 ## Bumping the derivation version
 
 If a change can alter what a build produces (downsampling, padding, translation convention, level layout,
@@ -136,6 +142,6 @@ served as valid.
 
 ## Not in v1
 
-`--shard`, tifffile index persistence, label-aware (`mode`) downsampling, bffile reader, resume builds,
+`--shard`, tifffile index persistence, bffile reader, resume builds,
 `refkv.compose` overlays (not in refkv 0.2.0), an in-process encoded-chunk LRU (`limits.chunk_cache_bytes`
 is accepted but the kernel page cache does the work).

@@ -1,6 +1,7 @@
 """Streaming pyramid builder (spec §9). Separate process from the server; writes fingerprint.json last."""
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import os
@@ -14,7 +15,7 @@ import numpy as np
 import zarr
 from zarr.storage import LocalStore
 
-from zarrbridge.build.downsample import block_mean
+from zarrbridge.build.downsample import block_mean, block_mode, looks_like_labels
 from zarrbridge.build.plan import Level, choose_factor, parse_factor, plan_dict, plan_levels
 from zarrbridge.cache.fingerprint import build_fingerprint, validate, write_fingerprint
 from zarrbridge.cache.layout import BUILD_JSON, SOURCE_JSON, cache_dir_for, fsync_tree, info_key, make_cache_dir
@@ -26,8 +27,9 @@ from zarrbridge.store.transcode import TranscodeStore
 _log = logging.getLogger("zarrbridge.build")
 
 BUILT, ERROR, SKIPPED_LOCKED, SKIPPED_VALID, UNSERVABLE = 0, 1, 3, 4, 5
-DEFAULT_MAX_BLOCK_BYTES = 256 << 20
-PROGRESS_EVERY = 16
+METHODS = {"mean": block_mean, "mode": block_mode}
+LABEL_SAMPLES = 8  # planes read to tell labels from intensities
+LABEL_WINDOW = 1024  # the centre window of each, in y and x
 
 
 class _Progress:
@@ -38,7 +40,6 @@ class _Progress:
                                       "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.started)),
                                       "eta_s": None, "bytes_read": 0, "bytes_written": 0}
         self.callback = callback
-        self._n = 0
 
     def level(self, k: int, total: int) -> None:
         self.state.update(level=k, done=0, total=total)
@@ -47,12 +48,10 @@ class _Progress:
     def tick(self, nbytes_read: int = 0) -> None:
         self.state["done"] += 1
         self.state["bytes_read"] += nbytes_read
-        self._n += 1
-        if self._n % PROGRESS_EVERY == 0:
-            done, total = self.state["done"], self.state["total"]
-            elapsed = time.time() - self.started
-            self.state["eta_s"] = round(elapsed / done * (total - done), 1) if done else None
-            self.flush()
+        done, total = self.state["done"], self.state["total"]
+        elapsed = time.time() - self.started
+        self.state["eta_s"] = round(elapsed / done * (total - done), 1) if done else None
+        self.flush()  # every block: a block is a whole shard, tens of megabytes
 
     def finish(self, **report: Any) -> dict:
         self.state.update(report)
@@ -73,7 +72,8 @@ class _Progress:
 
 def build(path: Path | str, config: Any, *, factor: str | None = None, levels: int | None = None,
           min_axis: int | None = None, force: bool = False, jobs: int = 1, report: Path | str | None = None,
-          cache_mode: str | None = None, progress: Callable[[dict], None] | None = None) -> int:
+          cache_mode: str | None = None, progress: Callable[[dict], None] | None = None,
+          method: str | None = None) -> int:
     """Build the pyramid cache for one file. Returns an exit code (spec §9.1)."""
     path = Path(path).resolve()
     t0 = time.time()
@@ -103,7 +103,8 @@ def build(path: Path | str, config: Any, *, factor: str | None = None, levels: i
             _write_report(report, {"path": str(path), "status": "skipped_locked", "cache_dir": str(cache_dir)})
             return SKIPPED_LOCKED
         try:
-            result = _build_locked(path, opened, config, cache_dir, mode, factor, levels, min_axis, jobs, progress, t0)
+            result = _build_locked(path, opened, config, cache_dir, mode, factor, levels, min_axis, jobs, progress, t0,
+                                   method or config.build.method)
         finally:
             lock.release()
         _write_report(report, result)
@@ -140,7 +141,7 @@ def _write_report(report: Path | str | None, data: dict) -> None:
 
 def _build_locked(path: Path, opened: Opened, config: Any, cache_dir: Path, mode: str, factor: str | None,
                   max_levels: int | None, min_axis: int | None, jobs: int,
-                  progress_cb: Callable[[dict], None] | None, t0: float) -> dict:
+                  progress_cb: Callable[[dict], None] | None, t0: float, method: str = "auto") -> dict:
     from zarrbridge.cache.layout import FINGERPRINT
     # Start clean: nothing half-valid may remain. Old levels and fingerprint go first.
     (cache_dir / FINGERPRINT).unlink(missing_ok=True)
@@ -158,6 +159,7 @@ def _build_locked(path: Path, opened: Opened, config: Any, cache_dir: Path, mode
     cache_store = LocalStore(str(cache_dir))
     plans: dict[str, list[Level]] = {}
     factors: dict[str, tuple[int, ...]] = {}
+    methods: dict[str, str] = {}
     written = 0
     for img in opened.images:
         if len(img.levels) > 1:
@@ -165,74 +167,90 @@ def _build_locked(path: Path, opened: Opened, config: Any, cache_dir: Path, mode
             _log.info("%s: image %r has %d native levels; not building", path, img.path, len(img.levels))
             continue
         f = parse_factor(factor, img) if factor and factor != "auto" else choose_factor(img, config, path)
+        src = zarr.open_array(source_store, path=img.level_path(0), mode="r")
         lv = plan_levels(img, f, min_axis if min_axis is not None else config.build.min_axis,
-                         max_levels if max_levels is not None else config.build.max_levels)
+                         max_levels if max_levels is not None else config.build.max_levels, src.dtype.itemsize)
         plans[img.path], factors[img.path] = lv, f
         if len(lv) < 2:
             continue
-        src = zarr.open_array(source_store, path=img.level_path(0), mode="r")
+        methods[img.path] = _choose_method(src, method)
+        _log.info("%s: image %r downsampled by %s", path, img.path, methods[img.path])
         for k in range(1, len(lv)):
             prog.level(k, _n_blocks(lv[k]))
             partial = f"{img.level_path(k)}.partial"
+            # Zarr v3 shards: a level is a few files, each holding many viewer-sized chunks. Chunks that are
+            # all zero are left out (the default), so empty space costs nothing.
             out = zarr.create_array(cache_store, name=partial, shape=lv[k].shape, chunks=lv[k].chunks,
-                                    dtype=src.dtype, fill_value=0, dimension_names=img.axis_names,
-                                    compressors=zarr.codecs.ZstdCodec(level=3, checksum=False),
-                                    config={"write_empty_chunks": True}, overwrite=True)
+                                    shards=lv[k].shards, dtype=src.dtype, fill_value=0,
+                                    dimension_names=img.axis_names,
+                                    compressors=zarr.codecs.ZstdCodec(level=3, checksum=False), overwrite=True)
             if k == 1:
                 reader = (lambda sl, _img=img.path: opened.read_region(_img, sl)) if opened.read_region else (lambda sl: src[sl])
             else:
                 prev = zarr.open_array(cache_store, path=img.level_path(k - 1), mode="r")
                 reader = (lambda sl, _p=prev: _p[sl])
             step = tuple(a // b for a, b in zip(lv[k].factor, lv[k - 1].factor))
-            _build_level(reader, out, lv[k], step, src.dtype.itemsize, jobs, prog)
+            _build_level(reader, out, lv[k], step, METHODS[methods[img.path]], jobs, prog)
             os.rename(cache_dir / partial, cache_dir / img.level_path(k))
         written += _dir_bytes(cache_dir / img.path if img.path else cache_dir)
         _write_info(cache_dir, img.path, source_store, lv, opened)
     fsync_tree(cache_dir)
     first = next(iter(plans.values()), None)
-    plan = plan_dict(first, factors[next(iter(factors))], config.build.codec, config.build.method) if first else \
-        {"factor": [], "levels": 1, "level_chunks": [], "codec": config.build.codec, "method": config.build.method}
+    first_method = next(iter(methods.values()), method)
+    plan = plan_dict(first, factors[next(iter(factors))], config.build.codec, first_method) if first else \
+        {"factor": [], "levels": 1, "level_chunks": [], "codec": config.build.codec, "method": first_method}
     plan["images"] = {p: plan_dict(l, factors[p])["level_shapes"] for p, l in plans.items() if len(l) > 1}
+    plan["methods"] = methods
     fp = build_fingerprint(opened, plan, duration_s=time.time() - t0)
     write_fingerprint(cache_dir, fp)
     return prog.finish(state="done", path=str(path), status="built", cache_dir=str(cache_dir),
                        bytes_written=written, levels={p: len(l) for p, l in plans.items()})
 
 
+def _choose_method(src, method: str) -> str:
+    """`mean` for intensities, `mode` for labels. `auto` reads a few planes spread through the image and asks
+    whether they look like labels (zarr-multiscale makes its user say which: `--data_origin`)."""
+    if method != "auto":
+        if method not in METHODS:
+            raise ValueError(f"build.method must be auto, mean or mode, not {method!r}")
+        return method
+    if src.ndim < 2:
+        return "mean"
+    lead = src.shape[:-2]
+    window = tuple(slice(max(0, (n - LABEL_WINDOW) // 2), max(0, (n - LABEL_WINDOW) // 2) + LABEL_WINDOW)
+                   for n in src.shape[-2:])
+    n_lead = int(np.prod(lead, dtype=np.int64))
+    # the middle of each of LABEL_SAMPLES equal runs of planes: the first and last planes are often empty
+    picks = sorted({int((j + 0.5) * n_lead / LABEL_SAMPLES) for j in range(LABEL_SAMPLES)})
+    sample = np.stack([np.asarray(src[tuple(int(v) for v in np.unravel_index(i, lead)) + window] if lead else src[window])
+                       for i in picks])
+    return "mode" if looks_like_labels(sample) else "mean"
+
+
 def _n_blocks(level: Level) -> int:
     n = 1
-    for s, c in zip(level.shape[:-1], level.chunks[:-1]):
+    for s, c in zip(level.shape, level.shards):
         n *= -(-s // c)
     return n
 
 
-def _blocks(level: Level, step: tuple[int, ...], itemsize: int, max_block_bytes: int = DEFAULT_MAX_BLOCK_BYTES):
-    """Output blocks: one output chunk along every axis but the last, which is full width unless the
-    input block would exceed max_block_bytes (then split on output-chunk boundaries)."""
-    shape, chunks = level.shape, level.chunks
-    lead = [range(0, s, c) for s, c in zip(shape[:-1], chunks[:-1])]
-    import itertools
-    for starts in itertools.product(*lead):
-        sl = [slice(s0, min(s0 + c, n)) for s0, c, n in zip(starts, chunks[:-1], shape[:-1])]
-        in_voxels_per_x = itemsize
-        for s, st in zip(sl, step[:-1]):
-            in_voxels_per_x *= (s.stop - s.start) * st
-        per_chunk = in_voxels_per_x * chunks[-1] * step[-1]
-        xstep = max(1, max_block_bytes // max(per_chunk, 1)) * chunks[-1]
-        for x0 in range(0, shape[-1], xstep):
-            yield tuple(sl) + (slice(x0, min(x0 + xstep, shape[-1])),)
+def _blocks(level: Level):
+    """One block per shard: a block is written as one whole file, never read back and rewritten."""
+    grid = [range(0, s, c) for s, c in zip(level.shape, level.shards)]
+    for starts in itertools.product(*grid):
+        yield tuple(slice(s0, min(s0 + c, n)) for s0, c, n in zip(starts, level.shards, level.shape))
 
 
 def _build_level(read: Callable[[tuple[slice, ...]], np.ndarray], out, level: Level, step: tuple[int, ...],
-                 itemsize: int, jobs: int, prog: _Progress) -> None:
+                 reduce: Callable[[np.ndarray, tuple[int, ...]], np.ndarray], jobs: int, prog: _Progress) -> None:
     def one(block: tuple[slice, ...]) -> None:
         src = tuple(slice(b.start * st, b.stop * st) for b, st in zip(block, step))
-        data = read(src)
-        band = block_mean(np.asarray(data), step)
-        out[block] = band
-        prog.tick(int(np.asarray(data).nbytes))
+        data = np.asarray(read(src))
+        if data.any():  # an all-zero block is left unwritten: the level's fill value already says zero
+            out[block] = reduce(data, step)
+        prog.tick(int(data.nbytes))
 
-    blocks = list(_blocks(level, step, itemsize))
+    blocks = list(_blocks(level))
     if jobs > 1:
         with ThreadPoolExecutor(max_workers=jobs) as ex:
             list(ex.map(one, blocks))

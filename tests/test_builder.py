@@ -13,11 +13,13 @@ import zarr
 from zarr.storage import LocalStore
 
 from tests.conftest import canonical, make_mrc, make_tiff, stack_u16
+from zarrbridge.build import plan
 from zarrbridge.build.builder import BUILT, ERROR, SKIPPED_LOCKED, SKIPPED_VALID, UNSERVABLE, build
-from zarrbridge.build.downsample import block_mean
+from zarrbridge.build.downsample import block_mean, block_mode
 from zarrbridge.cache.fingerprint import validate
 from zarrbridge.cache.locks import BuildLock
 from zarrbridge.readers.registry import open_dataset_reader
+from zarrbridge.server.config import Config
 
 
 def test_build_mrc_parity_with_reference(tmp_path, cfg_min4):
@@ -56,6 +58,51 @@ def test_build_tiff_stack_221(tmp_path, cfg_min4):
     assert np.array_equal(lvl1[:], block_mean(a, (1, 2, 2)))
     fp = json.loads((cache / "fingerprint.json").read_text())
     assert fp["reader"]["name"] == "tiff" and fp["plan"]["factor"] == [1, 2, 2]
+
+
+def _label_stack(shape=(12, 96, 128)):
+    """Blocks of one id each on a zero background; the first and last planes are empty."""
+    a = np.zeros(shape, dtype="<u2")
+    a[2:10, 8:40, 8:60], a[2:10, 40:90, 20:70], a[4:8, 10:30, 80:120] = 17, 18, 400
+    return a
+
+
+def test_build_labels_by_mode(tmp_path, cfg_min4):
+    a = _label_stack()
+    p = make_tiff(tmp_path / "nuclei.tif", a)
+    assert build(p, cfg_min4) == BUILT
+    cache = tmp_path / ".zarrbridge" / "nuclei.tif"
+    lvl1 = zarr.open_array(LocalStore(str(cache)), path="1", mode="r")
+    assert np.array_equal(lvl1[:], block_mode(a, (1, 2, 2)))
+    assert set(np.unique(lvl1[:])) <= {0, 17, 18, 400}  # a mean would invent ids along every edge
+    assert json.loads((cache / "fingerprint.json").read_text())["plan"]["method"] == "mode"
+    # the choice can be forced either way
+    assert build(p, cfg_min4, force=True, method="mean") == BUILT
+    assert np.array_equal(zarr.open_array(LocalStore(str(cache)), path="1", mode="r")[:], block_mean(a, (1, 2, 2)))
+    assert json.loads((cache / "fingerprint.json").read_text())["plan"]["methods"] == {"": "mean"}
+
+
+def test_build_intensities_by_mean(tmp_path, cfg_min4):
+    p = make_tiff(tmp_path / "s.tif", stack_u16())
+    assert build(p, cfg_min4) == BUILT
+    assert json.loads((tmp_path / ".zarrbridge" / "s.tif" / "fingerprint.json").read_text())["plan"]["method"] == "mean"
+
+
+def test_build_writes_few_files(tmp_path, monkeypatch):
+    """A level is shards, not a file per chunk, and a shard that would be all zero is not written."""
+    cfg = Config.load(file=None, env={}, overrides={"build": {"min_axis": 4, "max_levels": 3, "auto": False}})
+    a = stack_u16((40, 100, 120)) + 1
+    a[20:] = 0
+    p = make_tiff(tmp_path / "s.tif", a)
+    monkeypatch.setattr(plan, "SHARD_BYTES", 10 * 50 * 60 * 2)  # ten planes of level 1 per shard
+    assert build(p, cfg) == BUILT
+    cache = tmp_path / ".zarrbridge" / "s.tif"
+    lvl1 = zarr.open_array(LocalStore(str(cache)), path="1", mode="r")
+    assert lvl1.chunks == (1, 50, 60) and lvl1.shards == (10, 50, 60)
+    assert np.array_equal(lvl1[:], block_mean(a, (1, 2, 2)))
+    files = sorted(str(f.relative_to(cache / "1")) for f in (cache / "1").rglob("*") if f.is_file())
+    assert files == ["c/0/0/0", "c/1/0/0", "zarr.json"]  # 40 chunks: two shards hold the 20 that are not empty
+    assert json.loads((cache / "fingerprint.json").read_text())["plan"]["level_shards"][1] == [10, 50, 60]
 
 
 def test_build_refkv_ome_saves_index(tmp_path, cfg_min4):

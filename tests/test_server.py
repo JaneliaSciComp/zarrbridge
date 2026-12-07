@@ -129,6 +129,13 @@ def test_zarr_python_over_http(tmp_path):
     try:
         g = zarr.open_group(f"http://127.0.0.1:{port}/d/a.mrc", mode="r")
         assert np.array_equal(g["0"][:], mrcfile.open(p, permissive=True).data)
+        # a built level is shards: the client reads each chunk as a byte range of a shard file
+        from zarrbridge.build.builder import BUILT, build
+        from zarrbridge.build.downsample import block_mean
+        assert build(p, Config.load(env={}, overrides={"build": {"min_axis": 4, "max_levels": 2}})) == BUILT
+        g = zarr.open_group(f"http://127.0.0.1:{port}/d/a.mrc", mode="r")
+        assert g["1"].shards is not None
+        assert np.array_equal(g["1"][:], block_mean(mrcfile.open(p, permissive=True).data, (2, 2, 2)))
     finally:
         server.should_exit = True
         t.join(timeout=5)

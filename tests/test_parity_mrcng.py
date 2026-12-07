@@ -1,4 +1,4 @@
-"""Parity with mrc-ng-server: byte-identical level-0 cubes and level>=1 chunks; documented metadata diffs only.
+"""Parity with mrc-ng-server: byte-identical level-0 cubes and identical level>=1 voxels; documented diffs only.
 Requires the sibling checkout at ~/dev/mrc-ng-server (skipped otherwise)."""
 import json
 import sys
@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import zstandard
+import zarr
 from zarr.storage import LocalStore
 
 from tests.conftest import canonical, get, make_mrc
@@ -75,19 +75,18 @@ def test_parity_level0_and_pyramid(tmp_path, mrcng, shape, chunk, min_axis, leve
                 assert get(ds.store, f"0/c/{kz}/{ky}/{kx}") == ng
     os.close(fd)
 
-    # levels >= 1: our zstd chunks decompress to mrc-ng's raw chunk files. Documented diff: the spec clamps the
-    # chunk shape to the level shape (mrc-ng pads to the full chunk), so compare over our (clamped) extent.
+    # levels >= 1: our voxels are mrc-ng's raw chunk files. Documented diffs: our levels are Zarr v3 shards (a few
+    # files holding many chunks, where mrc-ng writes one file per chunk), and the spec clamps the chunk shape to
+    # the level shape (mrc-ng pads to the full chunk), so compare each of its chunks over our extent.
     for lvl in range(1, len(zb_ds)):
         ng_level = ng_dir / "omezarr" / str(lvl) / "c"
         files = [f for f in sorted(ng_level.rglob("*")) if f.is_file()]
         assert files, f"mrc-ng wrote no chunks for level {lvl}"
-        our_chunk = tuple(json.loads(get(ds.store, f"{lvl}/zarr.json"))["chunk_grid"]["configuration"]["chunk_shape"])
+        ours = zarr.open_array(LocalStore(str(ds.cache_dir)), path=str(lvl), mode="r")
+        assert ours.shards is not None
         for f in files:
-            key = f"{lvl}/c/" + "/".join(f.relative_to(ng_level).parts)
-            ours = get(ds.store, key)
-            assert ours is not None, key
-            ng = np.frombuffer(f.read_bytes(), "<i2").reshape((chunk,) * 3)[: our_chunk[0], : our_chunk[1], : our_chunk[2]]
-            assert zstandard.decompress(ours) == ng.tobytes(), key
-            if our_chunk == (chunk,) * 3:
-                assert zstandard.decompress(ours) == f.read_bytes(), key  # byte-identical when no clamping applies
+            coords = [int(c) for c in f.relative_to(ng_level).parts]
+            region = ours[tuple(slice(c * chunk, (c + 1) * chunk) for c in coords)]
+            ng = np.frombuffer(f.read_bytes(), "<i2").reshape((chunk,) * 3)
+            np.testing.assert_array_equal(region, ng[tuple(slice(0, n) for n in region.shape)], err_msg=str(f))
     ds.close()

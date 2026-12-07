@@ -13,6 +13,8 @@ Only ever increment. Changelog:
   derivation 4: downsampled axes halve together; the pyramid stops when every downsampled axis would fall below
                 min_axis. v3 stopped axes individually, leaving an anisotropic last level that made Neuroglancer
                 render only that level once its multi-channel setup reordered the display dimensions.
+  derivation 5: label data is downsampled by block mode (v4 averaged ids into ids of nothing); all-zero blocks
+                are left unwritten; levels are stored as Zarr v3 shards instead of one file per chunk.
 """
 from __future__ import annotations
 
@@ -32,7 +34,7 @@ from zarrbridge.cache.locks import is_locked
 from zarrbridge.readers.base import Opened
 
 SCHEMA_VERSION = 1
-DERIVATION_VERSION = 4
+DERIVATION_VERSION = 5
 
 Validity = Literal["valid", "stale", "outdated", "incompatible", "missing", "building"]
 

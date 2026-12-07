@@ -13,6 +13,9 @@ from zarrbridge.store.omezarr import level_transforms
 
 TILE = 512
 SPATIAL = ("z", "y", "x")
+# Voxel bytes one shard (one file of a built level) holds. The builder reads the source of a whole shard at
+# once, so this also bounds its memory: 32 MiB of output is 256 MiB of input at a factor of 2,2,2.
+SHARD_BYTES = 32 << 20
 
 
 @dataclass(frozen=True)
@@ -23,6 +26,24 @@ class Level:
     factor: tuple[int, ...]  # cumulative vs level 0
     scale: list[float]
     translation: list[float] | None
+    shards: tuple[int, ...] | None = None  # built levels: the shard (file) shape, a multiple of `chunks`
+
+
+def shard_shape(shape: tuple[int, ...], chunks: tuple[int, ...], itemsize: int,
+                target_bytes: int | None = None) -> tuple[int, ...]:
+    """Whole chunks per shard, filling the last axis first (x, then y, then the leading axes), up to
+    `target_bytes` of voxels: a level is a few large files instead of one small file per chunk."""
+    target_bytes = target_bytes or SHARD_BYTES
+    size = itemsize
+    for c in chunks:
+        size *= c
+    out = list(chunks)
+    for i in reversed(range(len(shape))):
+        whole_axis = size // chunks[i] * shape[i]
+        n = math.ceil(shape[i] / chunks[i]) if whole_axis <= target_bytes else max(1, target_bytes // size)
+        out[i] = chunks[i] * n
+        size = size // chunks[i] * min(out[i], shape[i])  # voxels past the array's edge cost nothing
+    return tuple(out)
 
 
 def _axis_index(image: ImageInfo) -> dict[str, int]:
@@ -62,7 +83,8 @@ def choose_factor(image: ImageInfo, config: Any, path: Path | str) -> tuple[int,
     return parse_factor("2,2,1", image)
 
 
-def plan_levels(image: ImageInfo, factor: tuple[int, ...], min_axis: int = 64, max_levels: int = 8) -> list[Level]:
+def plan_levels(image: ImageInfo, factor: tuple[int, ...], min_axis: int = 64, max_levels: int = 8,
+                itemsize: int = 1) -> list[Level]:
     shape = tuple(int(s) for s in image.shape)
     native = tuple(int(c) for c in image.native_chunks)
     ax = _axis_index(image)
@@ -87,10 +109,12 @@ def plan_levels(image: ImageInfo, factor: tuple[int, ...], min_axis: int = 64, m
             else:
                 chunks.append(min(c, n))
         scale, translation = level_transforms(image.scale, new_factor, image.translation)
-        levels.append(Level(len(levels), new_shape, tuple(chunks), new_factor, scale, translation))
+        levels.append(Level(len(levels), new_shape, tuple(chunks), new_factor, scale, translation,
+                            shard_shape(new_shape, tuple(chunks), itemsize)))
     return levels
 
 
 def plan_dict(levels: list[Level], factor: tuple[int, ...], codec: str = "zstd:3", method: str = "mean") -> dict:
     return {"factor": list(factor), "levels": len(levels), "level_chunks": [list(l.chunks) for l in levels],
-            "level_shapes": [list(l.shape) for l in levels], "codec": codec, "method": method}
+            "level_shapes": [list(l.shape) for l in levels],
+            "level_shards": [list(l.shards) if l.shards else None for l in levels], "codec": codec, "method": method}
