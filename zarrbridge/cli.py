@@ -55,6 +55,7 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--levels", type=int); b.add_argument("--min-axis", type=int)
     b.add_argument("--chunk", help="reserved"); b.add_argument("--codec", default=None)
     b.add_argument("--jobs", type=int, default=1); b.add_argument("--shard", help="reserved (v1.1)")
+    b.add_argument("--method", choices=["auto", "mean", "mode"], help="mean for intensities, mode for labels")
     b.add_argument("--force", action="store_true"); b.add_argument("--report", type=Path)
 
     st = sub.add_parser("status", help="table of datasets and their cache state")
@@ -163,7 +164,7 @@ def _build(args, config: Config) -> int:
         rep = args.report if (args.report and len(files) == 1) else (
             Path(f"{args.report}.{i}.json") if args.report else None)
         rc = build(f, config, factor=args.factor, levels=args.levels, min_axis=args.min_axis, force=args.force,
-                   jobs=args.jobs, report=rep)
+                   jobs=args.jobs, report=rep, method=args.method)
         print(json.dumps({"path": str(f), "exit": rc, "status": {0: "built", 3: "skipped_locked", 4: "skipped_valid",
                                                                    5: "unservable", 1: "error"}.get(rc, "error")}))
         if rc not in (0, 4) and worst == 0:

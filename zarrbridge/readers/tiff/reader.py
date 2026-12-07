@@ -44,6 +44,26 @@ class _Level:
     order: tuple[int, ...]  # transpose order: encoded (file) axis i == presented axis order[i]
     orig_shape: tuple[int, ...]
     orig_chunks: tuple[int, ...]
+    plane_stride: int = 0  # single-IFD stack: plane k's bytes start k * plane_stride after the only page's
+
+
+def single_ifd_planes(tf: tifffile.TiffFile) -> int:
+    """Planes an ImageJ stack declares behind its only IFD, else 0. ImageJ writes a stack past 4 GB this way:
+    one IFD for plane 0, the count in its description, then every plane's bytes back to back."""
+    if not tf.is_imagej or tf.pages.is_multipage:
+        return 0
+    n = (tf.imagej_metadata or {}).get("images", 1)
+    return n if isinstance(n, int) and n > 1 else 0
+
+
+def is_single_ifd_stack(path: Path) -> bool:
+    """Reads the header and first IFD only. refkv 0.2.0 serves such a file's first plane as the whole image, so
+    the registry sends it here instead (refkv reads them from d-v-b/refkv#304 on; drop the detour then)."""
+    try:
+        with tifffile.TiffFile(str(path)) as tf:
+            return single_ifd_planes(tf) > 0
+    except Exception:
+        return False
 
 
 class TiffReader:
@@ -77,6 +97,9 @@ class TiffReader:
         series = list(tf.series)
         if not series:
             raise ReaderRejected("tiff has no image series")
+        declared = single_ifd_planes(tf)
+        if declared and not series[0].is_truncated:  # tifffile fell back to the one plane the IFD describes
+            raise ReaderRejected(f"ImageJ stack declares {declared} planes behind one IFD, but the file does not hold them")
         multi = len(series) > 1
         metadata: dict[str, bytes] = {}
         grids: dict[str, tuple[int, ...]] = {}
@@ -186,9 +209,13 @@ class TiffReader:
             return None
         chunks = (1,) * n_lead + page_chunks
         page_grid = shape[:n_lead]
-        if int(np.prod(page_grid)) != len(pages):
-            return None
         passthrough = page0.compression == 1 and page0.predictor == 1 and page0.fillorder == 1 and page0.bitspersample in (8, 16, 32, 64)
+        plane_stride = 0
+        if int(np.prod(page_grid)) != len(pages):
+            # one IFD, every plane's bytes back to back behind it (tifffile checked they fit in the file)
+            if not (lvl.is_truncated and len(pages) == 1 and page0.is_contiguous and passthrough):
+                return None
+            plane_stride = int(page0.nbytes)
         endian = "big" if page0.parent.byteorder == ">" else "little"
         itemsize = np.dtype(lvl.dtype).itemsize
         byte_length = int(np.prod(chunks)) * itemsize
@@ -200,20 +227,20 @@ class TiffReader:
         return _Level(array_path, pshape, pchunks, omezarr.grid_shape(pshape, pchunks), n_lead, page_grid,
                       tuple(int(c) for c in page0.chunked), planar, has_samples, passthrough, endian, itemsize,
                       pages, max(int(b) for p in pages for b in p.databytecounts) if not passthrough else byte_length,
-                      tuple(order), shape, chunks)
+                      tuple(order), shape, chunks, plane_stride)
 
 
 def _read_chunk(fds: FdCache, path: Path, lv: _Level, coords: tuple[int, ...]) -> bytes | None:
     coords = tuple(coords[o] for o in lv.order)  # presented (NGFF) order -> file order
     lead, within = coords[:lv.n_lead], coords[lv.n_lead:]
     page_index = int(np.ravel_multi_index(lead, lv.page_grid)) if lv.n_lead else 0
-    page = lv.pages[page_index]
+    page = lv.pages[0 if lv.plane_stride else page_index]
     keyframe = page.keyframe
     try:
         seg = int(np.ravel_multi_index(within, lv.chunked))
     except ValueError:
         return None
-    offset, count = int(page.dataoffsets[seg]), int(page.databytecounts[seg])
+    offset, count = int(page.dataoffsets[seg]) + page_index * lv.plane_stride, int(page.databytecounts[seg])
     if count == 0:
         return b"\x00" * lv.byte_length if lv.passthrough else encode_chunk(np.zeros(lv.orig_chunks, dtype=keyframe.dtype))
     page_file = Path(page.parent.filehandle.path)  # multi-file OME-TIFF: the page may live in a companion file

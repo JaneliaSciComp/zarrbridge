@@ -27,7 +27,7 @@ factor = "auto"            # auto | "2,2,1" | "2,2,2"  (x,y,z)
 min_axis = 64
 max_levels = 8
 codec = "zstd:3"
-method = "mean"
+method = "auto"            # auto | mean | mode: mode for label data, which auto detects
 [build.factor_by_glob]
 "*.st" = "2,2,1"
 

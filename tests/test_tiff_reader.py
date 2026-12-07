@@ -7,6 +7,8 @@ import zarr
 import zstandard
 
 from tests.conftest import get, make_tiff, stack_u16
+from zarrbridge.readers.base import ReaderRejected
+from zarrbridge.readers.registry import open_dataset_reader
 from zarrbridge.readers.tiff.reader import TiffReader
 
 
@@ -59,6 +61,26 @@ def test_imagej_hyperstack_axes(tmp_path, cfg):
     arr = json.loads(get(op.store, "0/zarr.json"))
     assert arr["codecs"][0] == {"name": "transpose", "configuration": {"order": [1, 0, 2, 3]}}
     assert np.array_equal(zarr.open_group(op.store, mode="r")["0"][:], np.moveaxis(a[0], 1, 0))
+
+
+def test_imagej_single_ifd_stack(tmp_path, cfg):
+    """ImageJ's layout past 4 GB: one IFD, then every plane's bytes back to back."""
+    a = stack_u16()
+    p = make_tiff(tmp_path / "ij.tif", a, imagej=True, truncate=True, byteorder=">", rowsperstrip=32,
+                  resolution=(2.0, 2.0), metadata={"axes": "TYX", "unit": "\\u00B5m"})
+    with tifffile.TiffFile(p) as tf:
+        assert len(tf.pages) == 1
+    op = open_dataset_reader(p, cfg)  # refkv 0.2.0 would serve plane 0 as a 2-D image
+    assert op.reader_name == "tiff" and "refkv skipped" in op.reader_reason
+    img = op.images[0]
+    assert img.axis_names == ["t", "y", "x"] and img.shape == (5, 100, 120) and img.native_chunks == (1, 32, 120)
+    assert img.axes[1]["unit"] == "micrometer"
+    assert np.array_equal(zarr.open_group(op.store, mode="r")["0"][:], a)
+    op.close()
+    with open(p, "r+b") as f:  # a copy cut short is refused, not served as its first plane
+        f.truncate(p.stat().st_size - 100)
+    with pytest.raises(ReaderRejected, match="does not hold"):
+        open_dataset_reader(p, cfg)
 
 
 def test_ome_pyramid_and_series(tmp_path, cfg):
